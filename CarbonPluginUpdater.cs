@@ -6,6 +6,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -18,9 +19,12 @@ using Microsoft.VisualBasic.FileIO;
 class CarbonPluginUpdater
 {
     private const string ConfigFileName = "plugin_sources.txt";
-    private const int RequestTimeoutMs = 10000;
-    private const int MaxParallelRequests = 3;
+    private const string CacheFileName = "plugin_cache.txt";
+    private const int DefaultTimeoutSec = 8;
+    private const int DefaultThreads = 4;
     private const int MaxRemoteBytes = 10 * 1024 * 1024;
+    private const int EarlyStopThresholdBytes = 32 * 1024;
+    private const int EarlyStopMinProbeBytes = 4 * 1024;
 
     private static readonly object ConsoleLock = new object();
     private static bool isChecking;
@@ -38,6 +42,22 @@ class CarbonPluginUpdater
         TimeSpan.FromSeconds(2)
     );
 
+    class AppConfig
+    {
+        public string PluginDir;
+        public int Threads = DefaultThreads;
+        public int TimeoutMs = DefaultTimeoutSec * 1000;
+        public Dictionary<string, string> Sources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    class CacheEntry
+    {
+        public string Url;
+        public string ETag;
+        public string LastModifiedUtc;
+        public string RemoteVersionRaw;
+    }
+
     class CheckResult
     {
         public string FileName;
@@ -49,7 +69,9 @@ class CarbonPluginUpdater
         public byte[] RemoteBytes;
         public string Status; // UPDATE, LATEST, LOCAL_NEWER, SKIP, NOT_FOUND, ERROR
         public string Message;
+        public string Note;
         public long ElapsedMs;
+        public CacheEntry UpdatedCache;
     }
 
     static int Main(string[] args)
@@ -57,8 +79,7 @@ class CarbonPluginUpdater
         Console.OutputEncoding = Encoding.UTF8;
         Console.Title = "Carbon Plugin Updater";
 
-        // Use TLS 1.2 only on .NET Framework 4.x to avoid Windows 11 Schannel TLS 1.3 timeouts,
-        // and disable Expect100Continue to prevent unnecessary handshake stalls.
+        // Use TLS 1.2 only on .NET Framework 4.x to avoid Windows 11 Schannel TLS 1.3 stalls.
         ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
         ServicePointManager.Expect100Continue = false;
         ServicePointManager.UseNagleAlgorithm = false;
@@ -66,24 +87,28 @@ class CarbonPluginUpdater
 
         bool autoConfirm = args.Any(a => a.Equals("--auto", StringComparison.OrdinalIgnoreCase));
         bool noPause = autoConfirm || args.Any(a => a.Equals("--no-pause", StringComparison.OrdinalIgnoreCase));
+        bool noCache = args.Any(a => a.Equals("--no-cache", StringComparison.OrdinalIgnoreCase));
 
         string exeDir = AppDomain.CurrentDomain.BaseDirectory;
         string configPath = Path.Combine(exeDir, ConfigFileName);
+        string cachePath = Path.Combine(exeDir, CacheFileName);
 
         if (!File.Exists(configPath))
         {
             CreateDefaultConfig(configPath);
         }
 
-        string configuredDir;
-        Dictionary<string, string> customSources = LoadConfig(configPath, out configuredDir);
+        AppConfig config = LoadConfig(configPath);
+        Dictionary<string, CacheEntry> cache = noCache
+            ? new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase)
+            : LoadCache(cachePath);
 
         string argDir = args
             .Where(a => !a.StartsWith("--", StringComparison.Ordinal))
             .Select(a => CleanPathInput(a))
             .FirstOrDefault(a => !string.IsNullOrEmpty(a) && Directory.Exists(a));
 
-        string pluginDir = ResolvePluginDir(exeDir, configPath, configuredDir, argDir, autoConfirm);
+        string pluginDir = ResolvePluginDir(exeDir, configPath, config.PluginDir, argDir, autoConfirm);
         if (string.IsNullOrEmpty(pluginDir) || !Directory.Exists(pluginDir))
         {
             WriteColoredLine(ConsoleColor.Red, "[ERROR] Valid plugins directory not found.");
@@ -105,7 +130,8 @@ class CarbonPluginUpdater
 
         Console.WriteLine("========================================================");
         Console.WriteLine(" Target folder: " + pluginDir);
-        Console.WriteLine(string.Format(" Plugins found: {0} (checking with up to {1} parallel threads...)", files.Length, MaxParallelRequests));
+        Console.WriteLine(string.Format(" Plugins found: {0} (threads: {1}, timeout: {2}s, cache: {3})",
+            files.Length, config.Threads, config.TimeoutMs / 1000, noCache ? "off" : "on"));
         Console.WriteLine("========================================================");
         Console.WriteLine();
 
@@ -147,14 +173,16 @@ class CarbonPluginUpdater
 
         Stopwatch totalSw = Stopwatch.StartNew();
 
-        Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = MaxParallelRequests }, filePath =>
+        Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = config.Threads }, filePath =>
         {
             string fileName = Path.GetFileName(filePath);
             inFlight[fileName] = DateTime.UtcNow;
             CheckResult res;
             try
             {
-                res = CheckSinglePlugin(filePath, customSources);
+                CacheEntry cachedEntry;
+                cache.TryGetValue(fileName, out cachedEntry);
+                res = CheckSinglePlugin(filePath, config, cachedEntry);
             }
             catch (Exception ex)
             {
@@ -187,6 +215,25 @@ class CarbonPluginUpdater
         totalSw.Stop();
 
         List<CheckResult> ordered = results.OrderBy(r => r.FileName, StringComparer.OrdinalIgnoreCase).ToList();
+
+        // Update local HTTP cache file after all parallel checks finish
+        if (!noCache)
+        {
+            bool cacheDirty = false;
+            foreach (CheckResult r in ordered)
+            {
+                if (r.UpdatedCache != null)
+                {
+                    cache[r.FileName] = r.UpdatedCache;
+                    cacheDirty = true;
+                }
+            }
+            if (cacheDirty)
+            {
+                try { SaveCache(cachePath, cache); } catch { }
+            }
+        }
+
         List<CheckResult> toUpdate = ordered.Where(r => r.Status == "UPDATE").ToList();
 
         int countLatest = ordered.Count(r => r.Status == "LATEST");
@@ -284,6 +331,7 @@ class CarbonPluginUpdater
     private static void PrintCheckResult(int done, int total, CheckResult r)
     {
         string prefix = string.Format("[{0,2}/{1}] ", done, total);
+        string tag = string.IsNullOrEmpty(r.Note) ? "" : (" [" + r.Note + "]");
         ConsoleColor color;
         string body;
 
@@ -291,15 +339,15 @@ class CarbonPluginUpdater
         {
             case "UPDATE":
                 color = ConsoleColor.Green;
-                body = string.Format("[UPDATE]    {0,-26} {1} -> {2} ({3}ms)", r.FileName, r.LocalVersionRaw, r.RemoteVersionRaw, r.ElapsedMs);
+                body = string.Format("[UPDATE]    {0,-26} {1} -> {2} ({3}ms){4}", r.FileName, r.LocalVersionRaw, r.RemoteVersionRaw, r.ElapsedMs, tag);
                 break;
             case "LATEST":
                 color = ConsoleColor.DarkGray;
-                body = string.Format("[LATEST]    {0,-26} v{1} ({2}ms)", r.FileName, r.LocalVersionRaw, r.ElapsedMs);
+                body = string.Format("[LATEST]    {0,-26} v{1} ({2}ms){3}", r.FileName, r.LocalVersionRaw, r.ElapsedMs, tag);
                 break;
             case "LOCAL_NEWER":
                 color = ConsoleColor.Cyan;
-                body = string.Format("[NEWER]     {0,-26} local v{1} / remote v{2} ({3}ms)", r.FileName, r.LocalVersionRaw, r.RemoteVersionRaw, r.ElapsedMs);
+                body = string.Format("[NEWER]     {0,-26} local v{1} / remote v{2} ({3}ms){4}", r.FileName, r.LocalVersionRaw, r.RemoteVersionRaw, r.ElapsedMs, tag);
                 break;
             case "SKIP":
                 color = ConsoleColor.Yellow;
@@ -386,7 +434,7 @@ class CarbonPluginUpdater
         return input;
     }
 
-    private static CheckResult CheckSinglePlugin(string filePath, Dictionary<string, string> customSources)
+    private static CheckResult CheckSinglePlugin(string filePath, AppConfig config, CacheEntry cachedEntry)
     {
         Stopwatch sw = Stopwatch.StartNew();
         string fileName = Path.GetFileName(filePath);
@@ -399,7 +447,7 @@ class CarbonPluginUpdater
         bool isCustomUrl = false;
         string url = "https://umod.org/plugins/" + Uri.EscapeDataString(fileName);
         string customVal;
-        if (customSources.TryGetValue(fileName, out customVal))
+        if (config.Sources.TryGetValue(fileName, out customVal))
         {
             if (customVal.Equals("SKIP", StringComparison.OrdinalIgnoreCase))
             {
@@ -448,13 +496,77 @@ class CarbonPluginUpdater
             return res;
         }
 
-        byte[] remoteBytes;
-        string dlStatus;
-        string dlError;
-        if (!DownloadWithRetry(url, isCustomUrl, out remoteBytes, out dlStatus, out dlError))
+        CacheEntry usableCache = null;
+        if (cachedEntry != null &&
+            string.Equals(cachedEntry.Url, url, StringComparison.OrdinalIgnoreCase) &&
+            (!string.IsNullOrEmpty(cachedEntry.ETag) || !string.IsNullOrEmpty(cachedEntry.LastModifiedUtc)))
         {
-            res.Status = dlStatus;
-            res.Message = dlError;
+            string cachedRawCheck;
+            Version cachedVerCheck = ParseRawVersionString(cachedEntry.RemoteVersionRaw, out cachedRawCheck);
+            // Only send conditional headers when cached remote version is not newer than local,
+            // so canceled/rolled-back updates will still download fresh bytes.
+            if (cachedVerCheck != null && cachedVerCheck.CompareTo(res.LocalVersion) <= 0)
+            {
+                usableCache = cachedEntry;
+            }
+        }
+
+        string fetchStatus;
+        string fetchMessage;
+        bool notModified;
+        bool earlyStopped;
+        string earlyRemoteRaw;
+        Version earlyRemoteVer;
+        byte[] remoteBytes;
+        CacheEntry newCacheMeta;
+
+        bool ok = FetchPluginWithRetry(
+            url,
+            isCustomUrl,
+            config.TimeoutMs,
+            usableCache,
+            res.LocalVersion,
+            out remoteBytes,
+            out notModified,
+            out earlyStopped,
+            out earlyRemoteVer,
+            out earlyRemoteRaw,
+            out newCacheMeta,
+            out fetchStatus,
+            out fetchMessage
+        );
+
+        if (!ok)
+        {
+            res.Status = fetchStatus;
+            res.Message = fetchMessage;
+            res.ElapsedMs = sw.ElapsedMilliseconds;
+            return res;
+        }
+
+        if (notModified && usableCache != null)
+        {
+            string cachedRaw;
+            Version cachedVer = ParseRawVersionString(usableCache.RemoteVersionRaw, out cachedRaw);
+            res.RemoteVersion = cachedVer;
+            res.RemoteVersionRaw = cachedRaw;
+            res.Status = cachedVer.CompareTo(res.LocalVersion) == 0 ? "LATEST" : "LOCAL_NEWER";
+            res.Note = "304";
+            res.ElapsedMs = sw.ElapsedMilliseconds;
+            return res;
+        }
+
+        if (earlyStopped)
+        {
+            res.RemoteVersion = earlyRemoteVer;
+            res.RemoteVersionRaw = earlyRemoteRaw;
+            res.Status = earlyRemoteVer.CompareTo(res.LocalVersion) == 0 ? "LATEST" : "LOCAL_NEWER";
+            res.Note = "fast";
+            if (newCacheMeta != null)
+            {
+                newCacheMeta.RemoteVersionRaw = earlyRemoteRaw;
+                res.UpdatedCache = newCacheMeta;
+            }
             res.ElapsedMs = sw.ElapsedMilliseconds;
             return res;
         }
@@ -469,9 +581,7 @@ class CarbonPluginUpdater
 
         string remoteText = DecodeText(remoteBytes);
         string trimmed = remoteText.TrimStart();
-        if (trimmed.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("{", StringComparison.Ordinal))
+        if (IsHtmlOrJsonPrefix(trimmed))
         {
             res.Status = "ERROR";
             res.Message = "Remote returned HTML/JSON instead of a .cs file";
@@ -479,7 +589,7 @@ class CarbonPluginUpdater
             return res;
         }
 
-        bool hasClass = false;
+        bool hasClass;
         try
         {
             hasClass = ClassRegex.IsMatch(remoteText);
@@ -511,6 +621,12 @@ class CarbonPluginUpdater
             return res;
         }
 
+        if (newCacheMeta != null)
+        {
+            newCacheMeta.RemoteVersionRaw = remoteRaw;
+            res.UpdatedCache = newCacheMeta;
+        }
+
         int cmp = res.RemoteVersion.CompareTo(res.LocalVersion);
         if (cmp > 0)
         {
@@ -530,34 +646,97 @@ class CarbonPluginUpdater
         return res;
     }
 
-    private static bool DownloadWithRetry(string url, bool isCustomUrl, out byte[] data, out string errStatus, out string errMessage)
+    private static bool FetchPluginWithRetry(
+        string url,
+        bool isCustomUrl,
+        int timeoutMs,
+        CacheEntry cacheToUse,
+        Version localVersion,
+        out byte[] data,
+        out bool notModified,
+        out bool earlyStopped,
+        out Version earlyRemoteVer,
+        out string earlyRemoteRaw,
+        out CacheEntry newCacheMeta,
+        out string errStatus,
+        out string errMessage)
     {
         data = null;
+        notModified = false;
+        earlyStopped = false;
+        earlyRemoteVer = null;
+        earlyRemoteRaw = null;
+        newCacheMeta = null;
         errStatus = "ERROR";
         errMessage = "";
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
             HttpWebRequest req = null;
+            bool shouldAbort = false;
             try
             {
                 req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "GET";
                 req.Proxy = null; // Skip system proxy / WPAD auto-detection stalls
-                req.KeepAlive = false;
-                req.Timeout = RequestTimeoutMs;
-                req.ReadWriteTimeout = RequestTimeoutMs;
+                req.KeepAlive = true; // Reuse TCP/TLS sockets across plugins
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
                 req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
                 req.AllowAutoRedirect = true;
                 req.MaximumAutomaticRedirections = 5;
-                req.UserAgent = "CarbonPluginUpdater/2.1";
+                req.UserAgent = "CarbonPluginUpdater/2.2";
                 req.Accept = "*/*";
 
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (Stream stream = resp.GetResponseStream())
+                if (cacheToUse != null)
                 {
-                    data = ReadStreamWithLimit(stream, MaxRemoteBytes);
+                    if (!string.IsNullOrEmpty(cacheToUse.ETag))
+                    {
+                        req.Headers.Add("If-None-Match", cacheToUse.ETag);
+                    }
+                    DateTime lastMod;
+                    if (!string.IsNullOrEmpty(cacheToUse.LastModifiedUtc) &&
+                        DateTime.TryParse(cacheToUse.LastModifiedUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out lastMod))
+                    {
+                        req.IfModifiedSince = lastMod;
+                    }
                 }
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    string contentType = resp.ContentType ?? "";
+                    if (contentType.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        contentType.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        shouldAbort = true;
+                        errMessage = "Remote returned HTML/JSON instead of a .cs file";
+                        return false;
+                    }
+
+                    CacheEntry meta = ExtractCacheMeta(url, resp);
+                    bool allowEarlyStop = resp.ContentLength < 0 || resp.ContentLength > EarlyStopThresholdBytes;
+
+                    using (Stream stream = resp.GetResponseStream())
+                    {
+                        data = ReadStreamSmart(
+                            stream,
+                            MaxRemoteBytes,
+                            allowEarlyStop,
+                            localVersion,
+                            out earlyStopped,
+                            out earlyRemoteVer,
+                            out earlyRemoteRaw
+                        );
+                    }
+
+                    if (earlyStopped)
+                    {
+                        shouldAbort = true; // Stop receiving remaining bytes for large unchanged files
+                    }
+
+                    newCacheMeta = meta;
+                }
+
                 return true;
             }
             catch (WebException wex)
@@ -568,6 +747,12 @@ class CarbonPluginUpdater
                     if (resp != null)
                     {
                         int code = (int)resp.StatusCode;
+                        if (code == 304 && cacheToUse != null)
+                        {
+                            notModified = true;
+                            return true;
+                        }
+
                         if (code == 404)
                         {
                             errStatus = "NOT_FOUND";
@@ -579,14 +764,14 @@ class CarbonPluginUpdater
 
                         if (code == 429 && attempt == 0)
                         {
-                            int waitMs = ParseRetryAfterMs(resp.Headers["Retry-After"], 3000);
+                            int waitMs = ParseRetryAfterMs(resp.Headers["Retry-After"], 2500);
                             Thread.Sleep(waitMs);
                             continue;
                         }
 
                         if (code >= 500 && code < 600 && attempt == 0)
                         {
-                            Thread.Sleep(1500);
+                            Thread.Sleep(1000);
                             continue;
                         }
 
@@ -595,9 +780,10 @@ class CarbonPluginUpdater
                     }
                 }
 
+                shouldAbort = true;
                 if (attempt == 0 && (wex.Status == WebExceptionStatus.Timeout || wex.Status == WebExceptionStatus.ConnectFailure))
                 {
-                    Thread.Sleep(1500);
+                    Thread.Sleep(800);
                     continue;
                 }
 
@@ -606,12 +792,13 @@ class CarbonPluginUpdater
             }
             catch (Exception ex)
             {
+                shouldAbort = true;
                 errMessage = "Unexpected error: " + ex.Message;
                 return false;
             }
             finally
             {
-                if (req != null)
+                if (shouldAbort && req != null)
                 {
                     try { req.Abort(); } catch { }
                 }
@@ -622,25 +809,103 @@ class CarbonPluginUpdater
         return false;
     }
 
-    private static byte[] ReadStreamWithLimit(Stream stream, int maxBytes)
+    private static byte[] ReadStreamSmart(
+        Stream stream,
+        int maxBytes,
+        bool allowEarlyStop,
+        Version localVersion,
+        out bool earlyStopped,
+        out Version earlyRemoteVer,
+        out string earlyRemoteRaw)
     {
+        earlyStopped = false;
+        earlyRemoteVer = null;
+        earlyRemoteRaw = null;
+
         if (stream == null)
             return new byte[0];
 
         using (MemoryStream ms = new MemoryStream())
         {
-            byte[] buffer = new byte[16384];
+            byte[] buffer = new byte[8192];
             int total = 0;
             int read;
+            bool probed = false;
+
             while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
             {
                 total += read;
                 if (total > maxBytes)
                     throw new IOException("Remote file exceeded maximum allowed size.");
+
                 ms.Write(buffer, 0, read);
+
+                // For large/chunked responses, inspect the top of the file once and stop if no update is available
+                if (allowEarlyStop && !probed && total >= EarlyStopMinProbeBytes && total <= EarlyStopThresholdBytes)
+                {
+                    string prefix = DecodeText(ms.ToArray());
+                    string trimmed = prefix.TrimStart();
+                    if (IsHtmlOrJsonPrefix(trimmed))
+                    {
+                        return ms.ToArray();
+                    }
+
+                    string rawVer;
+                    Version parsed = ParseVersion(prefix, out rawVer);
+                    if (parsed != null)
+                    {
+                        probed = true;
+                        if (parsed.CompareTo(localVersion) <= 0)
+                        {
+                            earlyStopped = true;
+                            earlyRemoteVer = parsed;
+                            earlyRemoteRaw = rawVer;
+                            return null;
+                        }
+                    }
+                    else if (total >= EarlyStopThresholdBytes)
+                    {
+                        probed = true;
+                    }
+                }
             }
+
             return ms.ToArray();
         }
+    }
+
+    private static bool IsHtmlOrJsonPrefix(string trimmed)
+    {
+        return trimmed.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.StartsWith("{", StringComparison.Ordinal);
+    }
+
+    private static CacheEntry ExtractCacheMeta(string url, HttpWebResponse resp)
+    {
+        string etag = SanitizeTabField(resp.Headers["ETag"]);
+        string rawLastMod = resp.Headers["Last-Modified"];
+        string lastModUtc = "";
+
+        if (!string.IsNullOrEmpty(rawLastMod))
+        {
+            DateTime parsed;
+            if (DateTime.TryParse(rawLastMod, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out parsed))
+            {
+                lastModUtc = parsed.ToString("o", CultureInfo.InvariantCulture);
+            }
+        }
+
+        if (string.IsNullOrEmpty(etag) && string.IsNullOrEmpty(lastModUtc))
+            return null;
+
+        return new CacheEntry
+        {
+            Url = SanitizeTabField(url),
+            ETag = etag,
+            LastModifiedUtc = lastModUtc
+        };
     }
 
     private static int ParseRetryAfterMs(string headerValue, int defaultMs)
@@ -688,7 +953,15 @@ class CarbonPluginUpdater
         }
         if (!m.Success) return null;
 
-        rawVersion = m.Groups[1].Value;
+        return ParseRawVersionString(m.Groups[1].Value, out rawVersion);
+    }
+
+    private static Version ParseRawVersionString(string input, out string rawVersion)
+    {
+        rawVersion = null;
+        if (string.IsNullOrWhiteSpace(input)) return null;
+
+        rawVersion = input.Trim().TrimStart('v', 'V');
         Version v;
         if (!Version.TryParse(rawVersion, out v)) return null;
 
@@ -701,6 +974,63 @@ class CarbonPluginUpdater
         );
     }
 
+    private static Dictionary<string, CacheEntry> LoadCache(string path)
+    {
+        Dictionary<string, CacheEntry> map = new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(path)) return map;
+
+        try
+        {
+            foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                string[] parts = line.Split('\t');
+                if (parts.Length < 5) continue;
+
+                string fileName = parts[0].Trim();
+                if (string.IsNullOrEmpty(fileName)) continue;
+
+                map[fileName] = new CacheEntry
+                {
+                    Url = parts[1],
+                    ETag = parts[2],
+                    LastModifiedUtc = parts[3],
+                    RemoteVersionRaw = parts[4]
+                };
+            }
+        }
+        catch
+        {
+            // Ignore unreadable cache and rebuild naturally
+        }
+        return map;
+    }
+
+    private static void SaveCache(string path, Dictionary<string, CacheEntry> cache)
+    {
+        List<string> lines = new List<string>();
+        foreach (KeyValuePair<string, CacheEntry> kv in cache.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            CacheEntry e = kv.Value;
+            if (e == null) continue;
+            lines.Add(string.Join("\t", new string[]
+            {
+                SanitizeTabField(kv.Key),
+                SanitizeTabField(e.Url),
+                SanitizeTabField(e.ETag),
+                SanitizeTabField(e.LastModifiedUtc),
+                SanitizeTabField(e.RemoteVersionRaw)
+            }));
+        }
+        File.WriteAllLines(path, lines.ToArray(), new UTF8Encoding(false));
+    }
+
+    private static string SanitizeTabField(string val)
+    {
+        if (string.IsNullOrEmpty(val)) return "";
+        return val.Replace("\t", " ").Replace("\r", "").Replace("\n", "").Trim();
+    }
+
     private static void CreateDefaultConfig(string path)
     {
         string[] lines = new string[]
@@ -709,6 +1039,10 @@ class CarbonPluginUpdater
             "# Path to your plugins folder (leave empty to auto-detect or prompt on launch; you can also drag a folder onto the exe)",
             "# Example: DIR=C:\\RustServer\\carbon\\plugins",
             "DIR=",
+            "",
+            "# Optional tuning (uncomment to override defaults)",
+            "# THREADS=4",
+            "# TIMEOUT=8",
             "",
             "# Source override format: PluginName.cs=SKIP  or  PluginName.cs=https://direct-raw-url",
             "# Unlisted .cs files are checked against https://umod.org/plugins/PluginName.cs by default.",
@@ -722,10 +1056,9 @@ class CarbonPluginUpdater
         File.WriteAllLines(path, lines, new UTF8Encoding(false));
     }
 
-    private static Dictionary<string, string> LoadConfig(string path, out string pluginDir)
+    private static AppConfig LoadConfig(string path)
     {
-        pluginDir = null;
-        Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        AppConfig cfg = new AppConfig();
 
         foreach (string rawLine in File.ReadAllLines(path, Encoding.UTF8))
         {
@@ -741,14 +1074,26 @@ class CarbonPluginUpdater
 
             if (key.Equals("DIR", StringComparison.OrdinalIgnoreCase))
             {
-                pluginDir = CleanPathInput(val);
+                cfg.PluginDir = CleanPathInput(val);
+            }
+            else if (key.Equals("THREADS", StringComparison.OrdinalIgnoreCase))
+            {
+                int t;
+                if (int.TryParse(val, out t))
+                    cfg.Threads = Math.Min(Math.Max(t, 1), 8);
+            }
+            else if (key.Equals("TIMEOUT", StringComparison.OrdinalIgnoreCase))
+            {
+                int sec;
+                if (int.TryParse(val, out sec))
+                    cfg.TimeoutMs = Math.Min(Math.Max(sec, 3), 30) * 1000;
             }
             else
             {
-                map[key] = val;
+                cfg.Sources[key] = val;
             }
         }
-        return map;
+        return cfg;
     }
 
     private static void SaveDirToConfig(string configPath, string newDir)
