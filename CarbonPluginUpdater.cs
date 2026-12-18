@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -17,18 +18,24 @@ using Microsoft.VisualBasic.FileIO;
 class CarbonPluginUpdater
 {
     private const string ConfigFileName = "plugin_sources.txt";
-    private const int RequestTimeoutMs = 15000;
-    private const int MaxParallelRequests = 4;
+    private const int RequestTimeoutMs = 10000;
+    private const int MaxParallelRequests = 3;
+    private const int MaxRemoteBytes = 10 * 1024 * 1024;
+
+    private static readonly object ConsoleLock = new object();
+    private static bool isChecking;
 
     // Matches uncommented [Info("Title", "Author", "Version")] attributes, including optional extra args and leading "v"
     private static readonly Regex InfoRegex = new Regex(
         @"^[\t ]*\[Info\s*\(\s*""[^""]*""\s*,\s*""[^""]*""\s*,\s*""v?([0-9]+(?:\.[0-9]+){1,3})""",
-        RegexOptions.Multiline | RegexOptions.Compiled
+        RegexOptions.Multiline | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(2)
     );
 
     private static readonly Regex ClassRegex = new Regex(
         @"\bclass\s+[A-Za-z_][A-Za-z0-9_]*",
-        RegexOptions.Compiled
+        RegexOptions.Compiled,
+        TimeSpan.FromSeconds(2)
     );
 
     class CheckResult
@@ -42,33 +49,7 @@ class CarbonPluginUpdater
         public byte[] RemoteBytes;
         public string Status; // UPDATE, LATEST, LOCAL_NEWER, SKIP, NOT_FOUND, ERROR
         public string Message;
-    }
-
-    class TimeoutWebClient : WebClient
-    {
-        private readonly int timeoutMs;
-
-        public TimeoutWebClient(int timeoutMs)
-        {
-            this.timeoutMs = timeoutMs;
-        }
-
-        protected override WebRequest GetWebRequest(Uri address)
-        {
-            WebRequest req = base.GetWebRequest(address);
-            if (req != null)
-            {
-                req.Timeout = timeoutMs;
-                HttpWebRequest httpReq = req as HttpWebRequest;
-                if (httpReq != null)
-                {
-                    httpReq.ReadWriteTimeout = timeoutMs;
-                    httpReq.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-                    httpReq.AllowAutoRedirect = true;
-                }
-            }
-            return req;
-        }
+        public long ElapsedMs;
     }
 
     static int Main(string[] args)
@@ -76,10 +57,12 @@ class CarbonPluginUpdater
         Console.OutputEncoding = Encoding.UTF8;
         Console.Title = "Carbon Plugin Updater";
 
-        // Enable TLS 1.2, and TLS 1.3 when supported by the OS
+        // Use TLS 1.2 only on .NET Framework 4.x to avoid Windows 11 Schannel TLS 1.3 timeouts,
+        // and disable Expect100Continue to prevent unnecessary handshake stalls.
         ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
-        try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; } catch { }
-        ServicePointManager.DefaultConnectionLimit = 10;
+        ServicePointManager.Expect100Continue = false;
+        ServicePointManager.UseNagleAlgorithm = false;
+        ServicePointManager.DefaultConnectionLimit = 16;
 
         bool autoConfirm = args.Any(a => a.Equals("--auto", StringComparison.OrdinalIgnoreCase));
         bool noPause = autoConfirm || args.Any(a => a.Equals("--no-pause", StringComparison.OrdinalIgnoreCase));
@@ -109,7 +92,10 @@ class CarbonPluginUpdater
             return 1;
         }
 
-        string[] files = Directory.GetFiles(pluginDir, "*.cs", System.IO.SearchOption.TopDirectoryOnly);
+        string[] files = Directory.GetFiles(pluginDir, "*.cs", System.IO.SearchOption.TopDirectoryOnly)
+            .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
         if (files.Length == 0)
         {
             Console.WriteLine("No .cs plugins found in: " + pluginDir);
@@ -124,55 +110,94 @@ class CarbonPluginUpdater
         Console.WriteLine();
 
         ConcurrentBag<CheckResult> results = new ConcurrentBag<CheckResult>();
+        ConcurrentDictionary<string, DateTime> inFlight = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        int completed = 0;
+
+        lock (ConsoleLock)
+        {
+            isChecking = true;
+        }
+
+        Timer heartbeat = new Timer(delegate(object state)
+        {
+            lock (ConsoleLock)
+            {
+                if (!isChecking) return;
+                KeyValuePair<string, DateTime>[] snapshot = inFlight.ToArray();
+                if (snapshot.Length == 0) return;
+
+                DateTime now = DateTime.UtcNow;
+                List<string> active = new List<string>();
+                foreach (KeyValuePair<string, DateTime> kv in snapshot.OrderBy(p => p.Value))
+                {
+                    double secs = (now - kv.Value).TotalSeconds;
+                    if (secs >= 2.5)
+                    {
+                        active.Add(string.Format("{0} ({1}s)", kv.Key, (int)Math.Round(secs)));
+                    }
+                }
+                if (active.Count > 0)
+                {
+                    Console.ForegroundColor = ConsoleColor.DarkGray;
+                    Console.WriteLine(string.Format("[WAIT] Still checking {0} file(s): {1}", active.Count, string.Join(", ", active.ToArray())));
+                    Console.ResetColor();
+                }
+            }
+        }, null, 3000, 3000);
+
+        Stopwatch totalSw = Stopwatch.StartNew();
 
         Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = MaxParallelRequests }, filePath =>
         {
-            results.Add(CheckSinglePlugin(filePath, customSources));
+            string fileName = Path.GetFileName(filePath);
+            inFlight[fileName] = DateTime.UtcNow;
+            CheckResult res;
+            try
+            {
+                res = CheckSinglePlugin(filePath, customSources);
+            }
+            catch (Exception ex)
+            {
+                res = new CheckResult
+                {
+                    FileName = fileName,
+                    LocalPath = filePath,
+                    Status = "ERROR",
+                    Message = "Unhandled error: " + ex.Message,
+                    ElapsedMs = 0
+                };
+            }
+            finally
+            {
+                DateTime removed;
+                inFlight.TryRemove(fileName, out removed);
+            }
+
+            results.Add(res);
+            int done = Interlocked.Increment(ref completed);
+            PrintCheckResult(done, files.Length, res);
+            try { Console.Title = string.Format("Carbon Plugin Updater ({0}/{1})", done, files.Length); } catch { }
         });
 
-        List<CheckResult> ordered = results.OrderBy(r => r.FileName, StringComparer.OrdinalIgnoreCase).ToList();
-        List<CheckResult> toUpdate = new List<CheckResult>();
-
-        int countLatest = 0;
-        int countLocalNewer = 0;
-        int countSkip = 0;
-        int countNotFound = 0;
-        int countError = 0;
-
-        foreach (CheckResult r in ordered)
+        lock (ConsoleLock)
         {
-            switch (r.Status)
-            {
-                case "UPDATE":
-                    WriteColoredLine(ConsoleColor.Green, string.Format("[UPDATE]    {0,-28} {1} -> {2}", r.FileName, r.LocalVersionRaw, r.RemoteVersionRaw));
-                    toUpdate.Add(r);
-                    break;
-                case "LATEST":
-                    WriteColoredLine(ConsoleColor.DarkGray, string.Format("[LATEST]    {0,-28} v{1}", r.FileName, r.LocalVersionRaw));
-                    countLatest++;
-                    break;
-                case "LOCAL_NEWER":
-                    WriteColoredLine(ConsoleColor.Cyan, string.Format("[NEWER]     {0,-28} local v{1} / remote v{2} (skipped)", r.FileName, r.LocalVersionRaw, r.RemoteVersionRaw));
-                    countLocalNewer++;
-                    break;
-                case "SKIP":
-                    WriteColoredLine(ConsoleColor.Yellow, string.Format("[SKIPPED]   {0,-28} {1}", r.FileName, r.Message));
-                    countSkip++;
-                    break;
-                case "NOT_FOUND":
-                    WriteColoredLine(ConsoleColor.DarkYellow, string.Format("[NOT FOUND] {0,-28} {1}", r.FileName, r.Message));
-                    countNotFound++;
-                    break;
-                default:
-                    WriteColoredLine(ConsoleColor.Red, string.Format("[ERROR]     {0,-28} {1}", r.FileName, r.Message));
-                    countError++;
-                    break;
-            }
+            isChecking = false;
         }
+        heartbeat.Dispose();
+        totalSw.Stop();
+
+        List<CheckResult> ordered = results.OrderBy(r => r.FileName, StringComparer.OrdinalIgnoreCase).ToList();
+        List<CheckResult> toUpdate = ordered.Where(r => r.Status == "UPDATE").ToList();
+
+        int countLatest = ordered.Count(r => r.Status == "LATEST");
+        int countLocalNewer = ordered.Count(r => r.Status == "LOCAL_NEWER");
+        int countSkip = ordered.Count(r => r.Status == "SKIP");
+        int countNotFound = ordered.Count(r => r.Status == "NOT_FOUND");
+        int countError = ordered.Count(r => r.Status == "ERROR");
 
         Console.WriteLine();
-        Console.WriteLine(string.Format("Summary: {0} update(s) | {1} latest | {2} local newer | {3} skipped | {4} not found | {5} error(s)",
-            toUpdate.Count, countLatest, countLocalNewer, countSkip, countNotFound, countError));
+        Console.WriteLine(string.Format("Summary ({0:0.0}s): {1} update(s) | {2} latest | {3} local newer | {4} skipped | {5} not found | {6} error(s)",
+            totalSw.Elapsed.TotalSeconds, toUpdate.Count, countLatest, countLocalNewer, countSkip, countNotFound, countError));
         Console.WriteLine("========================================================");
 
         if (toUpdate.Count == 0)
@@ -256,6 +281,48 @@ class CarbonPluginUpdater
         return writeFailCount > 0 ? 1 : 0;
     }
 
+    private static void PrintCheckResult(int done, int total, CheckResult r)
+    {
+        string prefix = string.Format("[{0,2}/{1}] ", done, total);
+        ConsoleColor color;
+        string body;
+
+        switch (r.Status)
+        {
+            case "UPDATE":
+                color = ConsoleColor.Green;
+                body = string.Format("[UPDATE]    {0,-26} {1} -> {2} ({3}ms)", r.FileName, r.LocalVersionRaw, r.RemoteVersionRaw, r.ElapsedMs);
+                break;
+            case "LATEST":
+                color = ConsoleColor.DarkGray;
+                body = string.Format("[LATEST]    {0,-26} v{1} ({2}ms)", r.FileName, r.LocalVersionRaw, r.ElapsedMs);
+                break;
+            case "LOCAL_NEWER":
+                color = ConsoleColor.Cyan;
+                body = string.Format("[NEWER]     {0,-26} local v{1} / remote v{2} ({3}ms)", r.FileName, r.LocalVersionRaw, r.RemoteVersionRaw, r.ElapsedMs);
+                break;
+            case "SKIP":
+                color = ConsoleColor.Yellow;
+                body = string.Format("[SKIPPED]   {0,-26} {1}", r.FileName, r.Message);
+                break;
+            case "NOT_FOUND":
+                color = ConsoleColor.DarkYellow;
+                body = string.Format("[NOT FOUND] {0,-26} {1} ({2}ms)", r.FileName, r.Message, r.ElapsedMs);
+                break;
+            default:
+                color = ConsoleColor.Red;
+                body = string.Format("[ERROR]     {0,-26} {1} ({2}ms)", r.FileName, r.Message, r.ElapsedMs);
+                break;
+        }
+
+        lock (ConsoleLock)
+        {
+            Console.ForegroundColor = color;
+            Console.WriteLine(prefix + body);
+            Console.ResetColor();
+        }
+    }
+
     private static string ResolvePluginDir(string exeDir, string configPath, string configuredDir, string argDir, bool autoConfirm)
     {
         if (!string.IsNullOrEmpty(argDir))
@@ -321,6 +388,7 @@ class CarbonPluginUpdater
 
     private static CheckResult CheckSinglePlugin(string filePath, Dictionary<string, string> customSources)
     {
+        Stopwatch sw = Stopwatch.StartNew();
         string fileName = Path.GetFileName(filePath);
         CheckResult res = new CheckResult
         {
@@ -337,6 +405,7 @@ class CarbonPluginUpdater
             {
                 res.Status = "SKIP";
                 res.Message = "Marked SKIP in config";
+                res.ElapsedMs = sw.ElapsedMilliseconds;
                 return res;
             }
 
@@ -346,6 +415,7 @@ class CarbonPluginUpdater
             {
                 res.Status = "ERROR";
                 res.Message = "Invalid custom URL (only http/https supported)";
+                res.ElapsedMs = sw.ElapsedMilliseconds;
                 return res;
             }
 
@@ -362,6 +432,7 @@ class CarbonPluginUpdater
         {
             res.Status = "ERROR";
             res.Message = "Failed to read local file: " + ex.Message;
+            res.ElapsedMs = sw.ElapsedMilliseconds;
             return res;
         }
 
@@ -373,6 +444,7 @@ class CarbonPluginUpdater
         {
             res.Status = "SKIP";
             res.Message = "Could not parse [Info] version in local file";
+            res.ElapsedMs = sw.ElapsedMilliseconds;
             return res;
         }
 
@@ -383,6 +455,7 @@ class CarbonPluginUpdater
         {
             res.Status = dlStatus;
             res.Message = dlError;
+            res.ElapsedMs = sw.ElapsedMilliseconds;
             return res;
         }
 
@@ -390,6 +463,7 @@ class CarbonPluginUpdater
         {
             res.Status = "ERROR";
             res.Message = "Remote response is empty or too short";
+            res.ElapsedMs = sw.ElapsedMilliseconds;
             return res;
         }
 
@@ -401,13 +475,28 @@ class CarbonPluginUpdater
         {
             res.Status = "ERROR";
             res.Message = "Remote returned HTML/JSON instead of a .cs file";
+            res.ElapsedMs = sw.ElapsedMilliseconds;
             return res;
         }
 
-        if (!ClassRegex.IsMatch(remoteText))
+        bool hasClass = false;
+        try
+        {
+            hasClass = ClassRegex.IsMatch(remoteText);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            res.Status = "ERROR";
+            res.Message = "Regex timeout while inspecting remote file";
+            res.ElapsedMs = sw.ElapsedMilliseconds;
+            return res;
+        }
+
+        if (!hasClass)
         {
             res.Status = "ERROR";
             res.Message = "Remote content does not contain a C# class declaration";
+            res.ElapsedMs = sw.ElapsedMilliseconds;
             return res;
         }
 
@@ -418,6 +507,7 @@ class CarbonPluginUpdater
         {
             res.Status = "ERROR";
             res.Message = "Could not parse [Info] version in remote file";
+            res.ElapsedMs = sw.ElapsedMilliseconds;
             return res;
         }
 
@@ -436,6 +526,7 @@ class CarbonPluginUpdater
             res.Status = "LOCAL_NEWER";
         }
 
+        res.ElapsedMs = sw.ElapsedMilliseconds;
         return res;
     }
 
@@ -447,45 +538,61 @@ class CarbonPluginUpdater
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
+            HttpWebRequest req = null;
             try
             {
-                using (TimeoutWebClient wc = new TimeoutWebClient(RequestTimeoutMs))
+                req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Proxy = null; // Skip system proxy / WPAD auto-detection stalls
+                req.KeepAlive = false;
+                req.Timeout = RequestTimeoutMs;
+                req.ReadWriteTimeout = RequestTimeoutMs;
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                req.AllowAutoRedirect = true;
+                req.MaximumAutomaticRedirections = 5;
+                req.UserAgent = "CarbonPluginUpdater/2.1";
+                req.Accept = "*/*";
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream stream = resp.GetResponseStream())
                 {
-                    wc.Headers.Add("User-Agent", "CarbonPluginUpdater/2.0");
-                    data = wc.DownloadData(url);
+                    data = ReadStreamWithLimit(stream, MaxRemoteBytes);
                 }
                 return true;
             }
             catch (WebException wex)
             {
-                HttpWebResponse resp = wex.Response as HttpWebResponse;
-                if (resp != null)
+                using (WebResponse rawResp = wex.Response)
                 {
-                    int code = (int)resp.StatusCode;
-                    if (code == 404)
+                    HttpWebResponse resp = rawResp as HttpWebResponse;
+                    if (resp != null)
                     {
-                        errStatus = "NOT_FOUND";
-                        errMessage = isCustomUrl
-                            ? "Custom URL returned 404 Not Found"
-                            : "Not found on uMod";
+                        int code = (int)resp.StatusCode;
+                        if (code == 404)
+                        {
+                            errStatus = "NOT_FOUND";
+                            errMessage = isCustomUrl
+                                ? "Custom URL returned 404 Not Found"
+                                : "Not found on uMod";
+                            return false;
+                        }
+
+                        if (code == 429 && attempt == 0)
+                        {
+                            int waitMs = ParseRetryAfterMs(resp.Headers["Retry-After"], 3000);
+                            Thread.Sleep(waitMs);
+                            continue;
+                        }
+
+                        if (code >= 500 && code < 600 && attempt == 0)
+                        {
+                            Thread.Sleep(1500);
+                            continue;
+                        }
+
+                        errMessage = string.Format("HTTP {0}: {1}", code, resp.StatusDescription);
                         return false;
                     }
-
-                    if (code == 429 && attempt == 0)
-                    {
-                        int waitMs = ParseRetryAfterMs(resp.Headers["Retry-After"], 3000);
-                        Thread.Sleep(waitMs);
-                        continue;
-                    }
-
-                    if (code >= 500 && code < 600 && attempt == 0)
-                    {
-                        Thread.Sleep(1500);
-                        continue;
-                    }
-
-                    errMessage = string.Format("HTTP {0}: {1}", code, resp.StatusDescription);
-                    return false;
                 }
 
                 if (attempt == 0 && (wex.Status == WebExceptionStatus.Timeout || wex.Status == WebExceptionStatus.ConnectFailure))
@@ -502,10 +609,38 @@ class CarbonPluginUpdater
                 errMessage = "Unexpected error: " + ex.Message;
                 return false;
             }
+            finally
+            {
+                if (req != null)
+                {
+                    try { req.Abort(); } catch { }
+                }
+            }
         }
 
         errMessage = "Download failed after retry";
         return false;
+    }
+
+    private static byte[] ReadStreamWithLimit(Stream stream, int maxBytes)
+    {
+        if (stream == null)
+            return new byte[0];
+
+        using (MemoryStream ms = new MemoryStream())
+        {
+            byte[] buffer = new byte[16384];
+            int total = 0;
+            int read;
+            while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                total += read;
+                if (total > maxBytes)
+                    throw new IOException("Remote file exceeded maximum allowed size.");
+                ms.Write(buffer, 0, read);
+            }
+            return ms.ToArray();
+        }
     }
 
     private static int ParseRetryAfterMs(string headerValue, int defaultMs)
@@ -516,7 +651,7 @@ class CarbonPluginUpdater
         int seconds;
         if (int.TryParse(headerValue.Trim(), out seconds))
         {
-            return Math.Min(Math.Max(seconds, 1), 15) * 1000;
+            return Math.Min(Math.Max(seconds, 1), 10) * 1000;
         }
         return defaultMs;
     }
@@ -542,7 +677,15 @@ class CarbonPluginUpdater
     private static Version ParseVersion(string content, out string rawVersion)
     {
         rawVersion = null;
-        Match m = InfoRegex.Match(content);
+        Match m;
+        try
+        {
+            m = InfoRegex.Match(content);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return null;
+        }
         if (!m.Success) return null;
 
         rawVersion = m.Groups[1].Value;
@@ -650,9 +793,12 @@ class CarbonPluginUpdater
 
     private static void WriteColoredLine(ConsoleColor color, string message)
     {
-        Console.ForegroundColor = color;
-        Console.WriteLine(message);
-        Console.ResetColor();
+        lock (ConsoleLock)
+        {
+            Console.ForegroundColor = color;
+            Console.WriteLine(message);
+            Console.ResetColor();
+        }
     }
 
     private static void WaitExit(bool noPause)
